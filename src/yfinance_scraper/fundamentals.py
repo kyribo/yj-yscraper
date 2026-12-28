@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import calendar
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
+import logging
 from pathlib import Path
 import random
+import sys
 import threading
 import time
 from typing import Any
@@ -19,10 +22,12 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 import pandas as pd
 import yfinance as yf
+from yfinance.data import YfData
 
 from .scraper import normalize_ticker
 
 JAKARTA_TZ = ZoneInfo("Asia/Jakarta")
+LOGGER = logging.getLogger("yfinance_scraper")
 
 REVENUE_KEYS = (
     "Total Revenue",
@@ -142,13 +147,28 @@ def extract_net_income(
     return None, None
 
 
-def period_label_for_date(d: date) -> tuple[str, int]:
+def _subtract_quarter_ends(target_date: date, count: int) -> list[date]:
+    """Kembalikan daftar tanggal akhir kuartal mundur sebanyak `count` kuartal dari target_date."""
+    result: list[date] = []
+    for k in range(count):
+        total_months = target_date.year * 12 + (target_date.month - 1) - (k * 3)
+        year, month_idx = divmod(total_months, 12)
+        month = month_idx + 1
+        last_day = calendar.monthrange(year, month)[1]
+        result.append(date(year, month, last_day))
+    return result
+
+
+def period_label_for_date(d: date, fy_end_month: int = 12) -> tuple[str, int]:
     """Petakan tanggal akhir periode ke (label Q1/H1/Q3/FY, jumlah kuartal standar)."""
-    if d.month in PERIOD_MONTH_TO_LABEL:
-        label, quarters = PERIOD_MONTH_TO_LABEL[d.month]
-        return f"{label} {d.year}", quarters
-    q = (d.month - 1) // 3 + 1
-    return f"Q{q} {d.year}", q
+    months_into_fy = ((d.month - fy_end_month - 1) % 12) + 1
+    fy_year = d.year if (fy_end_month == 12 or d.month <= fy_end_month) else d.year + 1
+    quarter_map = {3: ("Q1", 1), 6: ("H1", 2), 9: ("Q3", 3), 12: ("FY", 4)}
+    if months_into_fy in quarter_map:
+        label, quarters = quarter_map[months_into_fy]
+        return f"{label} {fy_year}", quarters
+    q = (months_into_fy - 1) // 3 + 1
+    return f"Q{q} {fy_year}", q
 
 
 def match_release_date(
@@ -334,10 +354,7 @@ def compute_ytd_metric(
     if quarters_expected == 4 and target_date in a_values and a_values[target_date] is not None:
         return a_values[target_date], 12, "FY (12M)"
 
-    expected_months = [m for m in (3, 6, 9, 12)[:quarters_expected]]
-    needed_dates = [
-        date(target_date.year, m, {3: 31, 6: 30, 9: 30, 12: 31}[m]) for m in expected_months
-    ]
+    needed_dates = _subtract_quarter_ends(target_date, quarters_expected)
     if all(d in q_values and q_values[d] is not None for d in needed_dates):
         total = sum(float(q_values[d]) for d in needed_dates)  # type: ignore[arg-type]
         months = quarters_expected * 3
@@ -356,19 +373,192 @@ def compute_ytd_metric(
     return standalone, 3, "Standalone (3M)"
 
 
+class InfoFetchError(RuntimeError):
+    """Error retryable saat t.info kosong/tidak valid (mis. HTTP 401/429 Invalid Crumb)."""
+
+
+def is_poisoned_crumb(crumb: str | None) -> bool:
+    """Deteksi crumb yfinance yang kosong atau berisi respons error HTTP."""
+    if not crumb or not isinstance(crumb, str):
+        return True
+    low = crumb.lower()
+    return any(
+        bad in low
+        for bad in ("too many requests", "<html", "edge:", "unauthorized", "invalid crumb")
+    )
+
+
+class CrumbGuard:
+    """Penjaga crumb singleton YfData agar error 429 tidak meracuni seluruh sesi."""
+
+    def __init__(self, cooldown_seconds: float = 5.0) -> None:
+        self._lock = threading.Lock()
+        self._cooldown_seconds = cooldown_seconds
+        self._last_refresh = 0.0
+
+    @staticmethod
+    def _clear_poisoned_crumb(yf_data: YfData, clear_cookie: bool = False) -> None:
+        with yf_data._cookie_lock:
+            if clear_cookie or is_poisoned_crumb(getattr(yf_data, "_crumb", None)):
+                yf_data._crumb = None
+            if clear_cookie:
+                yf_data._cookie = None
+                if not getattr(yf_data, "_logged_in", False):
+                    try:
+                        yf_data._session.cookies.clear()
+                    except Exception:
+                        pass
+
+    def is_crumb_valid(self) -> bool:
+        try:
+            yf_data = YfData()
+            return not is_poisoned_crumb(getattr(yf_data, "_crumb", None))
+        except Exception:
+            return False
+
+    def ensure_valid(
+        self,
+        force_reset: bool = False,
+        max_retries: int = 5,
+        backoff_base: float = 5.0,
+        logger: logging.Logger | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> bool:
+        """Pastikan YfData memiliki crumb valid; reset dan retry dengan backoff jika 429/poisoned."""
+        log = logger or LOGGER
+        with self._lock:
+            yf_data = YfData()
+            now = time.monotonic()
+            current_crumb = getattr(yf_data, "_crumb", None)
+
+            if not force_reset and not is_poisoned_crumb(current_crumb):
+                return True
+            if (
+                force_reset
+                and not is_poisoned_crumb(current_crumb)
+                and (now - self._last_refresh) < self._cooldown_seconds
+            ):
+                return True
+
+            for attempt in range(max_retries):
+                clear_cookie = force_reset and attempt > 0
+                self._clear_poisoned_crumb(yf_data, clear_cookie=clear_cookie)
+                try:
+                    crumb, strategy = yf_data._get_cookie_and_crumb(timeout=15)
+                except Exception as exc:
+                    self._clear_poisoned_crumb(yf_data, clear_cookie=False)
+                    delay = min(backoff_base * (2**attempt) + random.uniform(0.2, 1.0), 45.0)
+                    log.warning(
+                        f"[CRUMB RETRY {attempt + 1}/{max_retries}] {type(exc).__name__}: {exc} "
+                        f"(sleep {delay:.1f}s)"
+                    )
+                    if attempt + 1 < max_retries:
+                        sleep_fn(delay)
+                    continue
+
+                if is_poisoned_crumb(crumb):
+                    self._clear_poisoned_crumb(yf_data, clear_cookie=True)
+                    delay = min(backoff_base * (2**attempt) + random.uniform(0.2, 1.0), 45.0)
+                    log.warning(
+                        f"[CRUMB RETRY {attempt + 1}/{max_retries}] Crumb tidak valid/kosong: "
+                        f"{str(crumb)[:60]!r} (sleep {delay:.1f}s)"
+                    )
+                    if attempt + 1 < max_retries:
+                        sleep_fn(delay)
+                    continue
+
+                self._last_refresh = time.monotonic()
+                log.info(f"Crumb Yahoo Finance valid (strategy={strategy})")
+                return True
+
+            log.error("Gagal memperoleh crumb Yahoo Finance yang valid setelah semua percobaan.")
+            return False
+
+
+class _YfinanceLogCounter(logging.Handler):
+    """Menghitung warning/error internal yfinance secara thread-safe untuk laporan kesehatan."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self._lock = threading.Lock()
+        self.counts: dict[str, int] = {
+            "429": 0,
+            "401": 0,
+            "invalid_crumb": 0,
+            "no_earnings_dates": 0,
+            "other_warning": 0,
+            "other_error": 0,
+        }
+
+    def emit(self, record: logging.LogRecord) -> None:
+        msg = record.getMessage().lower()
+        with self._lock:
+            matched = False
+            if "429" in msg or "rate-limited" in msg or "rate limit" in msg:
+                self.counts["429"] += 1
+                matched = True
+            if "401" in msg or "unauthorized" in msg:
+                self.counts["401"] += 1
+                matched = True
+            if "invalid crumb" in msg or "crumb" in msg:
+                self.counts["invalid_crumb"] += 1
+                matched = True
+            if "no earnings dates found" in msg:
+                self.counts["no_earnings_dates"] += 1
+                matched = True
+            if not matched:
+                if record.levelno >= logging.ERROR:
+                    self.counts["other_error"] += 1
+                else:
+                    self.counts["other_warning"] += 1
+
+    def summary(self) -> str:
+        with self._lock:
+            c = dict(self.counts)
+        return (
+            f"429={c['429']}, 401={c['401']}, crumb={c['invalid_crumb']}, "
+            f"no_earnings_dates={c['no_earnings_dates']}, "
+            f"other_warn={c['other_warning']}, other_err={c['other_error']}"
+        )
+
+
+def is_valid_info(info: dict[str, Any] | None) -> bool:
+    """Pastikan respons t.info valid dan bukan dict kosong akibat kegagalan crumb."""
+    if not info:
+        return False
+    identity_keys = ("symbol", "quoteType", "shortName", "longName", "currency", "financialCurrency")
+    return any(info.get(k) not in (None, "") for k in identity_keys)
+
+
 def scrape_ticker(
     symbol: str,
     fx_provider: FxRateProvider,
     today: date | None = None,
     skip_release_date: bool = False,
+    crumb_guard: CrumbGuard | None = None,
+    logger: logging.Logger | None = None,
 ) -> list[FundamentalRow]:
     """Ambil dan olah seluruh periode Q1/H1/Q3/FY yang tersedia untuk satu emiten IDX."""
+    log = logger or LOGGER
     ticker = normalize_ticker(symbol)
+    if crumb_guard is not None and not crumb_guard.is_crumb_valid():
+        crumb_guard.ensure_valid(force_reset=False, logger=log)
+
     t = yf.Ticker(ticker)
     info = t.info or {}
+    if not is_valid_info(info):
+        if crumb_guard is not None:
+            crumb_guard.ensure_valid(force_reset=True, logger=log)
+        raise InfoFetchError(f"{ticker}: t.info kosong/tidak valid (kemungkinan HTTP 401/429 crumb)")
+
+    if crumb_guard is not None and not crumb_guard.is_crumb_valid():
+        crumb_guard.ensure_valid(force_reset=True, logger=log)
+        raise InfoFetchError(f"{ticker}: crumb Yahoo Finance poisoned saat fetch t.info")
 
     quote_ccy = (info.get("currency") or "IDR").upper()
-    fin_ccy = (info.get("financialCurrency") or quote_ccy or "IDR").upper()
+    raw_fin_ccy = info.get("financialCurrency")
+    fin_ccy_missing = not raw_fin_ccy
+    fin_ccy = (raw_fin_ccy or quote_ccy or "IDR").upper()
 
     market_cap_raw = info.get("marketCap")
     market_cap_idr: float | None = None
@@ -411,6 +601,22 @@ def scrape_ticker(
         a_rev_keys_used[d] = rk
         a_ni_keys_used[d] = nk
 
+    fy_end_month = 12
+    last_fy_ts = info.get("lastFiscalYearEnd")
+    if isinstance(last_fy_ts, (int, float)) and last_fy_ts > 0:
+        try:
+            fy_end_month = datetime.fromtimestamp(last_fy_ts, tz=timezone.utc).month
+        except (OSError, OverflowError, ValueError):
+            fy_end_month = 12
+
+    mrq_date: date | None = None
+    mrq_ts = info.get("mostRecentQuarter")
+    if isinstance(mrq_ts, (int, float)) and mrq_ts > 0:
+        try:
+            mrq_date = datetime.fromtimestamp(mrq_ts, tz=timezone.utc).date()
+        except (OSError, OverflowError, ValueError):
+            mrq_date = None
+
     # Include all quarterly dates plus annual FY dates (up to most recent 4 FYs for clean output)
     all_dates = sorted(set(qis_map.keys()) | set(ais_map.keys()), reverse=True)
     if not all_dates:
@@ -430,14 +636,15 @@ def scrape_ticker(
                 fx_rate=None,
                 equity_idr=None,
                 equity_date=None,
-                notes="Laporan keuangan tidak tersedia di yfinance",
+                notes="Laporan keuangan periodik tidak tersedia di yfinance",
             )
         ]
 
     rows: list[FundamentalRow] = []
     used_release_dates: set[date] = set()
+    newest_stmt_date = all_dates[0]
     for d in all_dates:
-        period_str, q_expected = period_label_for_date(d)
+        period_str, q_expected = period_label_for_date(d, fy_end_month=fy_end_month)
         rev_raw, rev_months, rev_basis = compute_ytd_metric(d, q_rev, a_rev, q_expected)
         ni_raw, ni_months, ni_basis = compute_ytd_metric(d, q_ni, a_ni, q_expected)
 
@@ -447,6 +654,12 @@ def scrape_ticker(
 
         fx_rate = fx_provider.get_rate(fin_ccy, d)
         notes: list[str] = []
+        if fy_end_month != 12:
+            notes.append(f"FY end: {calendar.month_abbr[fy_end_month]}")
+        if d == newest_stmt_date and mrq_date is not None and d < mrq_date:
+            notes.append(f"Stmt tertinggal dari info ({mrq_date.isoformat()})")
+        if fin_ccy_missing:
+            notes.append(f"finCurrency kosong (pakai {fin_ccy})")
         if fx_rate is None and fin_ccy != "IDR":
             notes.append(f"Kurs {fin_ccy}/IDR tidak ditemukan")
 
@@ -765,6 +978,11 @@ _RETRYABLE_KEYWORDS = (
     "too many requests",
     "rate limit",
     "ratelimit",
+    "401",
+    "invalid crumb",
+    "infofetcherror",
+    "t.info kosong",
+    "crumb",
     "timeout",
     "timed out",
     "connection",
@@ -785,15 +1003,71 @@ _NON_RETRYABLE_KEYWORDS = (
 
 
 def is_retryable_error(exc: Exception) -> bool:
-    """Deteksi apakah error bersifat sementara (rate limit / timeout / koneksi)."""
+    """Deteksi apakah error bersifat sementara (rate limit / timeout / koneksi / crumb)."""
+    if isinstance(exc, (TimeoutError, ConnectionError, InfoFetchError)):
+        return True
     exc_name = type(exc).__name__.lower()
     msg = str(exc).lower()
     combined = f"{exc_name} {msg}"
     if any(k in combined for k in _NON_RETRYABLE_KEYWORDS):
         return False
-    if isinstance(exc, (TimeoutError, ConnectionError)):
-        return True
     return any(k in combined for k in _RETRYABLE_KEYWORDS)
+
+
+class _JakartaFormatter(logging.Formatter):
+    """Formatter log dengan timestamp Asia/Jakarta."""
+
+    def formatTime(self, record: logging.LogRecord, datefmt: str | None = None) -> str:
+        dt = datetime.fromtimestamp(record.created, tz=JAKARTA_TZ)
+        if datefmt:
+            return dt.strftime(datefmt)
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def setup_logging(
+    log_path: Path,
+) -> tuple[logging.Logger, _YfinanceLogCounter, Callable[[], None]]:
+    """Konfigurasi logging ke file (.log) dan stdout dengan routing logger yfinance ke file."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    file_handler = logging.FileHandler(log_path, encoding="utf-8")
+    file_handler.setLevel(logging.DEBUG)
+    file_handler.setFormatter(
+        _JakartaFormatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    )
+
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setLevel(logging.INFO)
+    console_handler.setFormatter(logging.Formatter("%(message)s"))
+
+    yf_counter = _YfinanceLogCounter()
+
+    app_logger = logging.getLogger("yfinance_scraper")
+    prev_app_handlers = list(app_logger.handlers)
+    prev_app_level = app_logger.level
+    prev_app_propagate = app_logger.propagate
+    app_logger.handlers = [file_handler, console_handler]
+    app_logger.setLevel(logging.INFO)
+    app_logger.propagate = False
+
+    yf_logger = logging.getLogger("yfinance")
+    prev_yf_handlers = list(yf_logger.handlers)
+    prev_yf_level = yf_logger.level
+    prev_yf_propagate = yf_logger.propagate
+    yf_logger.handlers = [file_handler, yf_counter]
+    yf_logger.setLevel(logging.WARNING)
+    yf_logger.propagate = False
+
+    def cleanup() -> None:
+        app_logger.handlers = prev_app_handlers
+        app_logger.setLevel(prev_app_level)
+        app_logger.propagate = prev_app_propagate
+        yf_logger.handlers = prev_yf_handlers
+        yf_logger.setLevel(prev_yf_level)
+        yf_logger.propagate = prev_yf_propagate
+        file_handler.flush()
+        file_handler.close()
+
+    return app_logger, yf_counter, cleanup
 
 
 def scrape_ticker_with_retry(
@@ -805,19 +1079,35 @@ def scrape_ticker_with_retry(
     skip_release_date: bool = False,
     scrape_fn: Callable[..., list[FundamentalRow]] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    logger: logging.Logger | None = None,
+    crumb_guard: CrumbGuard | None = None,
 ) -> list[FundamentalRow]:
     """Jalankan scrape_ticker dengan retry dan exponential backoff + jitter untuk error sementara."""
     fn = scrape_fn or scrape_ticker
+    log = logger or LOGGER
     attempt = 0
     while True:
         try:
+            if scrape_fn is None:
+                return fn(
+                    ticker,
+                    fx_provider,
+                    today=today,
+                    skip_release_date=skip_release_date,
+                    crumb_guard=crumb_guard,
+                    logger=log,
+                )
             return fn(ticker, fx_provider, today=today, skip_release_date=skip_release_date)
         except Exception as exc:
             if attempt >= retries or not is_retryable_error(exc):
                 raise
             delay = backoff_base * (2**attempt) + random.uniform(0.0, 0.5)
-            sleep_fn(delay)
             attempt += 1
+            log.warning(
+                f"[RETRY {attempt}/{retries}] {ticker:<8} | {type(exc).__name__}: {exc} "
+                f"(sleep {delay:.1f}s)"
+            )
+            sleep_fn(delay)
 
 
 def _error_row(ticker: str, today: date, message: str) -> FundamentalRow:
@@ -855,23 +1145,28 @@ def scrape_tickers_parallel(
     tickers: list[str],
     fx_provider: FxRateProvider,
     today: date,
-    workers: int = 6,
+    workers: int = 4,
     retries: int = 3,
     backoff_base: float = 2.0,
+    delay: float = 0.2,
     skip_release_date: bool = False,
     scrape_fn: Callable[..., list[FundamentalRow]] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    logger: logging.Logger | None = None,
+    crumb_guard: CrumbGuard | None = None,
 ) -> tuple[list[FundamentalRow], list[tuple[str, str]]]:
     """Ambil data banyak ticker secara paralel menggunakan ThreadPoolExecutor."""
+    log = logger or LOGGER
     total = len(tickers)
     max_workers = max(1, min(workers, total))
     all_rows: list[FundamentalRow] = []
     errors: list[tuple[str, str]] = []
-    print_lock = threading.Lock()
     start_all = time.monotonic()
 
     def run_one(ticker: str) -> tuple[str, list[FundamentalRow], float, str | None]:
         t0 = time.monotonic()
+        if delay > 0:
+            sleep_fn(random.uniform(0.0, delay))
         try:
             rows = scrape_ticker_with_retry(
                 ticker,
@@ -882,6 +1177,8 @@ def scrape_tickers_parallel(
                 skip_release_date=skip_release_date,
                 scrape_fn=scrape_fn,
                 sleep_fn=sleep_fn,
+                logger=log,
+                crumb_guard=crumb_guard,
             )
             return ticker, rows, time.monotonic() - t0, None
         except Exception as exc:
@@ -896,21 +1193,26 @@ def scrape_tickers_parallel(
             ticker, rows, took, err_msg = fut.result()
             completed += 1
             all_rows.extend(rows)
-            if err_msg is not None:
-                errors.append((ticker, err_msg))
-                status = f"ERROR ({err_msg[:80]})"
-            else:
-                ok_count += 1
-                status = f"{len(rows)} periode"
-
             elapsed = time.monotonic() - start_all
             avg = elapsed / completed
             eta = avg * (total - completed)
-            with print_lock:
-                print(
-                    f"[{completed:>{len(str(total))}}/{total}] {ticker:<8} -> {status} "
-                    f"({took:.1f}s) | ok:{ok_count} err:{len(errors)} | ETA {_format_duration(eta)}",
-                    flush=True,
+            if err_msg is not None:
+                errors.append((ticker, err_msg))
+                log.error(
+                    f"[{completed:>{len(str(total))}}/{total}] {ticker:<8} -> ERROR ({err_msg}) "
+                    f"({took:.1f}s) | ok:{ok_count} err:{len(errors)} | ETA {_format_duration(eta)}"
+                )
+            elif len(rows) == 1 and rows[0].basis == "No Data":
+                ok_count += 1
+                log.warning(
+                    f"[{completed:>{len(str(total))}}/{total}] {ticker:<8} -> No Data "
+                    f"({took:.1f}s) | ok:{ok_count} err:{len(errors)} | ETA {_format_duration(eta)}"
+                )
+            else:
+                ok_count += 1
+                log.info(
+                    f"[{completed:>{len(str(total))}}/{total}] {ticker:<8} -> {len(rows)} periode "
+                    f"({took:.1f}s) | ok:{ok_count} err:{len(errors)} | ETA {_format_duration(eta)}"
                 )
 
     return all_rows, errors
@@ -933,16 +1235,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Folder output file .xlsx. Default: data",
     )
     parser.add_argument(
+        "--log-dir",
+        type=Path,
+        default=Path("logs"),
+        help="Folder penyimpanan file log per eksekusi. Default: logs",
+    )
+    parser.add_argument(
         "--workers",
         type=int,
-        default=6,
-        help="Jumlah thread paralel (rekomendasi: 4-8). Default: 6",
+        default=4,
+        help="Jumlah thread paralel (rekomendasi: 3-6 agar aman dari HTTP 429). Default: 4",
     )
     parser.add_argument(
         "--retries",
         type=int,
         default=3,
         help="Jumlah percobaan ulang saat kena rate limit / error sementara. Default: 3",
+    )
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=0.2,
+        help="Jeda jitter maksimum (detik) sebelum tiap request ticker. Default: 0.2",
     )
     parser.add_argument(
         "--limit",
@@ -964,6 +1278,8 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit("--workers harus >= 1")
     if args.retries < 0:
         raise SystemExit("--retries harus >= 0")
+    if args.delay < 0:
+        raise SystemExit("--delay harus >= 0")
     if args.limit is not None and args.limit < 1:
         raise SystemExit("--limit harus >= 1")
 
@@ -974,37 +1290,77 @@ def main(argv: list[str] | None = None) -> None:
         tickers = tickers[: args.limit]
 
     now_jkt = datetime.now(JAKARTA_TZ)
-    fx_provider = FxRateProvider()
-    print(
-        f"Memulai scraping {len(tickers)} kode saham "
-        f"(workers={min(args.workers, len(tickers))}, retries={args.retries}, "
-        f"skip_release_date={args.skip_release_date}) ..."
-    )
-    try:
-        fx_provider.get_rate("USD", now_jkt.date())
-    except Exception as exc:
-        print(f"[WARN] Pre-warm kurs USDIDR=X gagal (akan dicoba ulang saat dibutuhkan): {exc}")
-
-    t_start = time.monotonic()
-    all_rows, errors = scrape_tickers_parallel(
-        tickers,
-        fx_provider,
-        today=now_jkt.date(),
-        workers=args.workers,
-        retries=args.retries,
-        skip_release_date=args.skip_release_date,
-    )
-    total_elapsed = time.monotonic() - t_start
-
     timestamp = now_jkt.strftime("%Y%m%d_%H%M%S")
     output_path = args.output_dir / f"idx_fundamentals_{timestamp}.xlsx"
-    export_to_xlsx(all_rows, tickers, output_path, errors=errors)
-    print(
-        f"\nSelesai dalam {_format_duration(total_elapsed)}! "
-        f"Berhasil: {len(tickers) - len(errors)}/{len(tickers)}, Gagal: {len(errors)}."
-    )
-    if errors:
-        sample = ", ".join(t for t, _ in errors[:20])
-        suffix = f" (+{len(errors) - 20} lainnya)" if len(errors) > 20 else ""
-        print(f"Ticker gagal (lihat sheet 'Errors'): {sample}{suffix}")
-    print(f"File tersimpan di: {output_path}")
+    log_path = args.log_dir / f"yscrap_{timestamp}.log"
+    log, yf_counter, close_logging = setup_logging(log_path)
+
+    try:
+        log.info(
+            f"Memulai scraping {len(tickers)} kode saham dari {args.input} "
+            f"(workers={min(args.workers, len(tickers))}, retries={args.retries}, "
+            f"delay={args.delay}, skip_release_date={args.skip_release_date}) ..."
+        )
+        log.info(f"Log file: {log_path}")
+
+        crumb_guard = CrumbGuard()
+        if not crumb_guard.ensure_valid(force_reset=False, max_retries=5, backoff_base=4.0, logger=log):
+            log.warning(
+                "Crumb Yahoo Finance belum siap di awal; proses tetap jalan dengan retry per ticker."
+            )
+
+        fx_provider = FxRateProvider()
+        try:
+            rate = fx_provider.get_rate("USD", now_jkt.date())
+            log.info(
+                f"Pre-warm kurs USDIDR=X OK (latest={rate:,.2f})"
+                if rate
+                else "Pre-warm kurs USDIDR=X kosong"
+            )
+        except Exception as exc:
+            log.warning(
+                f"Pre-warm kurs USDIDR=X gagal (akan dicoba ulang saat dibutuhkan): {exc}"
+            )
+
+        t_start = time.monotonic()
+        all_rows, errors = scrape_tickers_parallel(
+            tickers,
+            fx_provider,
+            today=now_jkt.date(),
+            workers=args.workers,
+            retries=args.retries,
+            delay=args.delay,
+            skip_release_date=args.skip_release_date,
+            logger=log,
+            crumb_guard=crumb_guard,
+        )
+        total_elapsed = time.monotonic() - t_start
+
+        export_to_xlsx(all_rows, tickers, output_path, errors=errors)
+        latest_rows = _pick_latest_rows(all_rows, tickers)
+        no_data_count = sum(1 for r in latest_rows if r.basis == "No Data")
+        missing_mcap = sum(
+            1
+            for r in latest_rows
+            if r.basis not in ("No Data", "Error") and r.market_cap_idr is None
+        )
+        missing_fin_ccy = sum(
+            1 for r in latest_rows if "finCurrency kosong" in r.notes
+        )
+        log.info(
+            f"Selesai dalam {_format_duration(total_elapsed)}! "
+            f"Berhasil: {len(tickers) - len(errors)}/{len(tickers)} "
+            f"(No Data: {no_data_count}), Gagal: {len(errors)}."
+        )
+        log.info(
+            f"Kualitas data Latest: missing_mcap={missing_mcap}, "
+            f"missing_fin_ccy={missing_fin_ccy}"
+        )
+        log.info(f"Health yfinance: {yf_counter.summary()}")
+        if errors:
+            sample = ", ".join(t for t, _ in errors[:20])
+            suffix = f" (+{len(errors) - 20} lainnya)" if len(errors) > 20 else ""
+            log.warning(f"Ticker gagal (lihat sheet 'Errors' & log): {sample}{suffix}")
+        log.info(f"File tersimpan di: {output_path}")
+    finally:
+        close_logging()

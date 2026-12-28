@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
+import logging
 from pathlib import Path
 import tempfile
 import threading
@@ -15,8 +16,10 @@ import openpyxl
 import pandas as pd
 
 from yfinance_scraper.fundamentals import (
+    CrumbGuard,
     FundamentalRow,
     FxRateProvider,
+    InfoFetchError,
     calculate_annualized_per,
     calculate_pbv,
     compute_ytd_metric,
@@ -24,12 +27,16 @@ from yfinance_scraper.fundamentals import (
     extract_net_income,
     format_ratio,
     format_tbm,
+    is_poisoned_crumb,
     is_retryable_error,
+    is_valid_info,
     match_release_date,
     period_label_for_date,
     read_tickers,
+    scrape_ticker,
     scrape_ticker_with_retry,
     scrape_tickers_parallel,
+    setup_logging,
 )
 
 
@@ -59,6 +66,11 @@ class TestFundamentals(unittest.TestCase):
         self.assertEqual(period_label_for_date(date(2026, 6, 30)), ("H1 2026", 2))
         self.assertEqual(period_label_for_date(date(2026, 9, 30)), ("Q3 2026", 3))
         self.assertEqual(period_label_for_date(date(2025, 12, 31)), ("FY 2025", 4))
+        # Non-December FY end (e.g., AMOR.JK with June 30 FY end)
+        self.assertEqual(period_label_for_date(date(2026, 6, 30), fy_end_month=6), ("FY 2026", 4))
+        self.assertEqual(period_label_for_date(date(2026, 9, 30), fy_end_month=6), ("Q1 2027", 1))
+        self.assertEqual(period_label_for_date(date(2026, 12, 31), fy_end_month=6), ("H1 2027", 2))
+        self.assertEqual(period_label_for_date(date(2026, 3, 31), fy_end_month=6), ("Q3 2026", 3))
 
     def test_compute_ytd_metric(self) -> None:
         q_vals = {
@@ -71,6 +83,16 @@ class TestFundamentals(unittest.TestCase):
         self.assertEqual(compute_ytd_metric(date(2026, 6, 30), q_vals, a_vals, 2), (22.0, 6, "YTD (6M)"))
         self.assertEqual(compute_ytd_metric(date(2026, 9, 30), q_vals, a_vals, 3), (36.0, 9, "YTD (9M)"))
         self.assertEqual(compute_ytd_metric(date(2025, 12, 31), q_vals, a_vals, 4), (48.0, 12, "FY (12M)"))
+        # Non-December FY Q3 sum (Mar + Dec + Sep)
+        q_june_fy = {
+            date(2025, 9, 30): 5.0,
+            date(2025, 12, 31): 6.0,
+            date(2026, 3, 31): 7.0,
+        }
+        self.assertEqual(
+            compute_ytd_metric(date(2026, 3, 31), q_june_fy, {}, 3),
+            (18.0, 9, "YTD (9M)"),
+        )
         # Incomplete prior year falls back to standalone
         q_partial = {date(2025, 9, 30): 9.0}
         self.assertEqual(
@@ -230,6 +252,7 @@ class TestFundamentals(unittest.TestCase):
             workers=3,
             retries=2,
             backoff_base=0.01,
+            delay=0.0,
             skip_release_date=True,
             scrape_fn=fake_scrape,
             sleep_fn=sleeps.append,
@@ -247,6 +270,112 @@ class TestFundamentals(unittest.TestCase):
             latest_tickers = [wb["Latest"].cell(row=r, column=1).value for r in range(2, 5)]
             self.assertEqual(latest_tickers, ["AAA.JK", "BBB.JK", "CCC.JK"])
             self.assertEqual(wb["Errors"]["A2"].value, "CCC.JK")
+
+    def test_crumb_guard_clears_poisoned_crumb(self) -> None:
+        self.assertTrue(is_poisoned_crumb(None))
+        self.assertTrue(is_poisoned_crumb(""))
+        self.assertTrue(is_poisoned_crumb("Too Many Requests"))
+        self.assertTrue(is_poisoned_crumb("<html>error</html>"))
+        self.assertFalse(is_poisoned_crumb("abc123XYZ"))
+
+        self.assertFalse(is_valid_info({}))
+        self.assertFalse(is_valid_info({"trailingPegRatio": None}))
+        self.assertTrue(is_valid_info({"symbol": "AADI.JK", "financialCurrency": "USD"}))
+        self.assertTrue(is_retryable_error(InfoFetchError("info kosong")))
+
+        class FakeSession:
+            class Cookies:
+                def clear(self) -> None:
+                    pass
+
+            def __init__(self) -> None:
+                self.cookies = self.Cookies()
+
+        class FakeYfData:
+            def __init__(self) -> None:
+                self._crumb: str | None = "Too Many Requests"
+                self._cookie = None
+                self._logged_in = False
+                self._cookie_lock = threading.Lock()
+                self._session = FakeSession()
+                self.calls = 0
+
+            def _get_cookie_and_crumb(self, timeout: int = 15) -> tuple[str | None, str]:
+                self.calls += 1
+                if self.calls == 1:
+                    self._crumb = "Too Many Requests"
+                    raise RuntimeError("429 Too Many Requests")
+                self._crumb = "valid_crumb_123"
+                return self._crumb, "basic"
+
+        fake_data = FakeYfData()
+        sleeps: list[float] = []
+        guard = CrumbGuard(cooldown_seconds=0.0)
+        with patch("yfinance_scraper.fundamentals.YfData", return_value=fake_data):
+            ok = guard.ensure_valid(
+                force_reset=False,
+                max_retries=3,
+                backoff_base=0.1,
+                sleep_fn=sleeps.append,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(fake_data._crumb, "valid_crumb_123")
+        self.assertEqual(fake_data.calls, 2)
+        self.assertEqual(len(sleeps), 1)
+
+    def test_empty_statements_returns_no_data_not_ttm(self) -> None:
+        class FakeTicker:
+            def __init__(self, _sym: str) -> None:
+                self.info = {
+                    "symbol": "AXIO.JK",
+                    "currency": "IDR",
+                    "financialCurrency": "IDR",
+                    "marketCap": 881_860_000_000,
+                    "totalRevenue": 1_881_056_870_400,
+                    "netIncomeToCommon": 95_765_299_200,
+                    "priceToBook": 1.60,
+                }
+                self.quarterly_income_stmt = pd.DataFrame()
+                self.income_stmt = pd.DataFrame()
+                self.quarterly_balance_sheet = pd.DataFrame()
+                self.balance_sheet = pd.DataFrame()
+
+        with patch("yfinance_scraper.fundamentals.yf.Ticker", FakeTicker):
+            rows = scrape_ticker(
+                "AXIO.JK",
+                FxRateProvider(),
+                today=date(2026, 12, 28),
+                skip_release_date=True,
+            )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].basis, "No Data")
+        self.assertIsNone(rows[0].revenue_idr)
+        self.assertIsNone(rows[0].net_income_idr)
+        self.assertIsNone(rows[0].pbv)
+
+    def test_setup_logging_captures_app_and_yfinance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "yscrap_test.log"
+            logger, yf_counter, cleanup = setup_logging(log_file)
+            try:
+                logger.info("hello info")
+                logger.warning("hello retry warning")
+                yf_log = logging.getLogger("yfinance")
+                yf_log.warning("Crumb fetch rate-limited (HTTP 429), continuing without crumb")
+                yf_log.error("HTTP Error 401: Invalid Crumb")
+                yf_log.error("PTRO.JK: No earnings dates found, symbol may be delisted")
+            finally:
+                cleanup()
+
+            content = log_file.read_text(encoding="utf-8")
+            self.assertIn("[INFO] yfinance_scraper: hello info", content)
+            self.assertIn("[WARNING] yfinance_scraper: hello retry warning", content)
+            self.assertIn("[ERROR] yfinance: PTRO.JK: No earnings dates found", content)
+            self.assertEqual(yf_counter.counts["429"], 1)
+            self.assertEqual(yf_counter.counts["401"], 1)
+            self.assertEqual(yf_counter.counts["invalid_crumb"], 2)
+            self.assertEqual(yf_counter.counts["no_earnings_dates"], 1)
+            self.assertEqual(logging.getLogger("yfinance").handlers, [])
 
     def test_export_to_xlsx(self) -> None:
         rows = [

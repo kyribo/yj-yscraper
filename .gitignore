@@ -9,9 +9,11 @@ wheels/
 # Virtual environments
 .venv
 
-# Local env, reports & scraped output
+# Local env, reports, logs & scraped output
 .env
 data/
+logs/
 report/
 *.csv
+*.log
 *.parquet
