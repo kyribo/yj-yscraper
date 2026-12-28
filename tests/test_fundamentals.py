@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
 import tempfile
+import threading
+import time
 import unittest
+from unittest.mock import patch
 
 import openpyxl
 import pandas as pd
 
 from yfinance_scraper.fundamentals import (
     FundamentalRow,
+    FxRateProvider,
     calculate_annualized_per,
     calculate_pbv,
     compute_ytd_metric,
@@ -19,9 +24,12 @@ from yfinance_scraper.fundamentals import (
     extract_net_income,
     format_ratio,
     format_tbm,
+    is_retryable_error,
     match_release_date,
     period_label_for_date,
     read_tickers,
+    scrape_ticker_with_retry,
+    scrape_tickers_parallel,
 )
 
 
@@ -30,6 +38,8 @@ class TestFundamentals(unittest.TestCase):
         self.assertEqual(format_tbm(734_185_534_783_488), "734.19 T")
         self.assertEqual(format_tbm(12_345_678_901), "12.35 B")
         self.assertEqual(format_tbm(567_890_000), "567.89 M")
+        self.assertEqual(format_tbm(999_999_000_000), "1.00 T")
+        self.assertEqual(format_tbm(999_999_000), "1.00 B")
         self.assertEqual(format_tbm(-2_500_000_000_000), "-2.50 T")
         self.assertEqual(format_tbm(None), "N/A")
 
@@ -121,6 +131,122 @@ class TestFundamentals(unittest.TestCase):
         val, key = extract_net_income(df, "2026-09-30")
         self.assertAlmostEqual(val or 0.0, 181_680_018.65, places=2)
         self.assertEqual(key, "est:Basic EPSxBasic Average Shares")
+
+    def test_fx_provider_thread_safe_single_fetch(self) -> None:
+        provider = FxRateProvider()
+        calls = 0
+        call_lock = threading.Lock()
+        dates = pd.to_datetime(["2026-09-29", "2026-09-30", "2026-10-01"])
+        fake_hist = pd.DataFrame({"Close": [17980.0, 17736.4, 17884.8]}, index=dates)
+
+        class FakeTicker:
+            def __init__(self, _pair: str) -> None:
+                pass
+
+            def history(self, **_kwargs: object) -> pd.DataFrame:
+                nonlocal calls
+                time.sleep(0.05)
+                with call_lock:
+                    calls += 1
+                return fake_hist
+
+        with patch("yfinance_scraper.fundamentals.yf.Ticker", FakeTicker):
+            with ThreadPoolExecutor(max_workers=10) as pool:
+                results = list(
+                    pool.map(lambda _i: provider.get_rate("USD", date(2026, 9, 30)), range(10))
+                )
+
+        self.assertEqual(calls, 1)
+        self.assertEqual(results, [17736.4] * 10)
+        # Weekend fallback picks prior trading day (2026-09-30)
+        with patch("yfinance_scraper.fundamentals.yf.Ticker", FakeTicker):
+            self.assertEqual(provider.get_rate("USD", date(2026, 10, 4)), 17884.8)
+
+    def test_retry_and_parallel_ordering(self) -> None:
+        self.assertTrue(is_retryable_error(RuntimeError("HTTP 429 Too Many Requests")))
+        self.assertTrue(is_retryable_error(TimeoutError("read timed out")))
+        self.assertFalse(is_retryable_error(RuntimeError("404 Not Found")))
+        self.assertFalse(is_retryable_error(RuntimeError("No data found, symbol may be delisted")))
+
+        sleeps: list[float] = []
+        attempts: dict[str, int] = {}
+        attempts_lock = threading.Lock()
+
+        def fake_scrape(
+            ticker: str,
+            _fx: FxRateProvider,
+            today: date,
+            skip_release_date: bool = False,
+        ) -> list[FundamentalRow]:
+            with attempts_lock:
+                attempts[ticker] = attempts.get(ticker, 0) + 1
+                n = attempts[ticker]
+            # Simulate out-of-order completion
+            if ticker == "AAA.JK":
+                time.sleep(0.04)
+            if ticker == "BBB.JK" and n == 1:
+                raise RuntimeError("429 Too Many Requests")
+            if ticker == "CCC.JK":
+                raise RuntimeError("404 Not Found")
+            return [
+                FundamentalRow(
+                    ticker=ticker,
+                    period="Q3 2026",
+                    basis="YTD (9M)",
+                    period_end=date(2026, 9, 30),
+                    release_date="N/A" if skip_release_date else "2026-10-28",
+                    market_cap_idr=1e12,
+                    revenue_idr=1e11,
+                    net_income_idr=1e10,
+                    per_annualized=75.0,
+                    pbv=2.0,
+                    orig_currency="IDR",
+                    fx_rate=1.0,
+                    equity_idr=5e11,
+                    equity_date=date(2026, 9, 30),
+                    notes="",
+                )
+            ]
+
+        fx = FxRateProvider()
+        rows = scrape_ticker_with_retry(
+            "BBB.JK",
+            fx,
+            today=date(2026, 12, 28),
+            retries=2,
+            backoff_base=0.1,
+            scrape_fn=fake_scrape,
+            sleep_fn=sleeps.append,
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(len(sleeps), 1)
+
+        attempts.clear()
+        tickers = ["AAA.JK", "BBB.JK", "CCC.JK"]
+        all_rows, errors = scrape_tickers_parallel(
+            tickers,
+            fx,
+            today=date(2026, 12, 28),
+            workers=3,
+            retries=2,
+            backoff_base=0.01,
+            skip_release_date=True,
+            scrape_fn=fake_scrape,
+            sleep_fn=sleeps.append,
+        )
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0][0], "CCC.JK")
+        self.assertEqual(attempts["CCC.JK"], 1)  # 404 is not retried
+        self.assertEqual(attempts["BBB.JK"], 2)  # 429 succeeded on retry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "parallel.xlsx"
+            export_to_xlsx(all_rows, tickers, out, errors=errors)
+            wb = openpyxl.load_workbook(out)
+            self.assertEqual(wb.sheetnames, ["Latest", "All Periods", "Raw (IDR)", "Errors"])
+            latest_tickers = [wb["Latest"].cell(row=r, column=1).value for r in range(2, 5)]
+            self.assertEqual(latest_tickers, ["AAA.JK", "BBB.JK", "CCC.JK"])
+            self.assertEqual(wb["Errors"]["A2"].value, "CCC.JK")
 
     def test_export_to_xlsx(self) -> None:
         rows = [

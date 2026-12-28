@@ -16,16 +16,18 @@ Atau jalankan langsung tanpa aktivasi manual menggunakan `uv run`.
 
 ## Scraper Fundamental (Excel `.xlsx`)
 
-Membaca daftar kode saham dari `stk-cd.txt` lalu mengekspor `Market Cap`, `Release Date` (`Q1`/`H1`/`Q3`/`FY`), `Revenue`, `Net Income`, `PER Annualized`, dan `PBV` ke file Excel ber-timestamp di folder `data/` (3 sheet: `Latest`, `All Periods`, `Raw (IDR)`):
+Membaca daftar kode saham dari `stk-cd.txt` secara paralel (`ThreadPoolExecutor` + retry backoff) lalu mengekspor `Market Cap`, `Release Date` (`Q1`/`H1`/`Q3`/`FY`), `Revenue`, `Net Income`, `PER Annualized`, dan `PBV` ke file Excel ber-timestamp di folder `data/` (sheet: `Latest`, `All Periods`, `Raw (IDR)`, dan `Errors` jika ada ticker gagal):
 
 ```bash
 uv run yscrap
 ```
 
-Dengan path kustom:
+Contoh dengan opsi paralel & kontrol:
 
 ```bash
-uv run yscrap --input stk-cd.txt --output-dir data
+uv run yscrap --input stk-cd.txt --output-dir data --workers 6 --retries 3
+uv run yscrap --workers 6 --limit 20                 # uji cepat 20 saham pertama
+uv run yscrap --workers 6 --skip-release-date        # lebih cepat (lewati earnings_dates)
 ```
 
 Nilai laporan keuangan dalam mata uang selain IDR (mis. USD untuk `ADRO`/`PTRO`) otomatis dikonversi ke IDR menggunakan kurs penutupan `<CCY>IDR=X` pada akhir periode terkait.

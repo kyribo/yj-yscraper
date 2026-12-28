@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
+import random
+import threading
+import time
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -86,11 +91,11 @@ def format_tbm(value: float | None) -> str:
         return "N/A"
     sign = "-" if value < 0 else ""
     abs_val = abs(float(value))
-    if abs_val >= 1e12:
+    if round(abs_val / 1e12, 2) >= 1.0:
         return f"{sign}{abs_val / 1e12:,.2f} T"
-    if abs_val >= 1e9:
+    if round(abs_val / 1e9, 2) >= 1.0:
         return f"{sign}{abs_val / 1e9:,.2f} B"
-    if abs_val >= 1e6:
+    if round(abs_val / 1e6, 2) >= 1.0:
         return f"{sign}{abs_val / 1e6:,.2f} M"
     return f"{sign}{abs_val:,.2f}"
 
@@ -206,24 +211,40 @@ def calculate_pbv(
 
 
 class FxRateProvider:
-    """Cache dan ambil kurs historis <CCY>IDR=X pada atau sebelum tanggal target."""
+    """Cache thread-safe dan ambil kurs historis <CCY>IDR=X pada atau sebelum tanggal target."""
 
     def __init__(self) -> None:
         self._series_cache: dict[str, pd.Series] = {}
+        self._pair_locks: dict[str, threading.Lock] = {}
+        self._meta_lock = threading.Lock()
+
+    def _get_pair_lock(self, ccy: str) -> threading.Lock:
+        with self._meta_lock:
+            lock = self._pair_locks.get(ccy)
+            if lock is None:
+                lock = threading.Lock()
+                self._pair_locks[ccy] = lock
+            return lock
 
     def _load_pair(self, currency: str) -> pd.Series:
         ccy = currency.upper()
-        if ccy not in self._series_cache:
+        cached = self._series_cache.get(ccy)
+        if cached is not None:
+            return cached
+        with self._get_pair_lock(ccy):
+            cached = self._series_cache.get(ccy)
+            if cached is not None:
+                return cached
             pair = f"{ccy}IDR=X"
             hist = yf.Ticker(pair).history(period="6y", interval="1d", auto_adjust=False)
             if hist is None or hist.empty or "Close" not in hist.columns:
-                self._series_cache[ccy] = pd.Series(dtype="float64")
+                series = pd.Series(dtype="float64")
             else:
                 close = hist["Close"].dropna().copy()
                 close.index = [ts.date() for ts in close.index]
-                close = close[~pd.Index(close.index).duplicated(keep="last")].sort_index()
-                self._series_cache[ccy] = close
-        return self._series_cache[ccy]
+                series = close[~pd.Index(close.index).duplicated(keep="last")].sort_index()
+            self._series_cache[ccy] = series
+            return series
 
     def get_rate(self, currency: str | None, as_of: date) -> float | None:
         """Ambil kurs penutupan currency->IDR pada <= as_of (mundur jika libur/akhir pekan)."""
@@ -235,9 +256,10 @@ class FxRateProvider:
         series = self._load_pair(ccy)
         if series.empty:
             return None
-        eligible = [d for d in series.index if d <= as_of]
-        if eligible:
-            return float(series.loc[eligible[-1]])
+        idx = series.index
+        pos = idx.searchsorted(as_of, side="right") - 1
+        if pos >= 0:
+            return float(series.iloc[pos])
         return None
 
 
@@ -338,6 +360,7 @@ def scrape_ticker(
     symbol: str,
     fx_provider: FxRateProvider,
     today: date | None = None,
+    skip_release_date: bool = False,
 ) -> list[FundamentalRow]:
     """Ambil dan olah seluruh periode Q1/H1/Q3/FY yang tersedia untuk satu emiten IDX."""
     ticker = normalize_ticker(symbol)
@@ -359,7 +382,7 @@ def scrape_ticker(
     ais = t.income_stmt
     qbs = t.quarterly_balance_sheet
     abs_ = t.balance_sheet
-    release_dates = _extract_release_dates(t)
+    release_dates = [] if skip_release_date else _extract_release_dates(t)
 
     qis_map = _date_map(qis)
     ais_map = _date_map(ais)
@@ -561,8 +584,9 @@ def export_to_xlsx(
     rows: list[FundamentalRow],
     ticker_order: list[str],
     output_path: Path,
+    errors: list[tuple[str, str]] | None = None,
 ) -> Path:
-    """Tulis hasil ke file Excel dengan 3 sheet: Latest, All Periods, dan Raw (IDR)."""
+    """Tulis hasil ke file Excel: Latest, All Periods, Raw (IDR), dan Errors (jika ada)."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     wb = openpyxl.Workbook()
 
@@ -721,8 +745,175 @@ def export_to_xlsx(
     ws_raw = wb.create_sheet("Raw (IDR)")
     _style_sheet(ws_raw, raw_headers, raw_data, raw_align, raw_num_formats)
 
+    if errors:
+        order_idx = {t: i for i, t in enumerate(ticker_order)}
+        sorted_errors = sorted(errors, key=lambda item: order_idx.get(item[0], 999))
+        ws_err = wb.create_sheet("Errors")
+        _style_sheet(
+            ws_err,
+            ["Ticker", "Error"],
+            [[t, msg] for t, msg in sorted_errors],
+            ["center", "left"],
+        )
+
     wb.save(output_path)
     return output_path
+
+
+_RETRYABLE_KEYWORDS = (
+    "429",
+    "too many requests",
+    "rate limit",
+    "ratelimit",
+    "timeout",
+    "timed out",
+    "connection",
+    "temporarily",
+    "502",
+    "503",
+    "504",
+    "500",
+    "jsondecodeerror",
+    "expecting value",
+    "curl",
+)
+_NON_RETRYABLE_KEYWORDS = (
+    "no data found",
+    "symbol may be delisted",
+    "404",
+)
+
+
+def is_retryable_error(exc: Exception) -> bool:
+    """Deteksi apakah error bersifat sementara (rate limit / timeout / koneksi)."""
+    exc_name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    combined = f"{exc_name} {msg}"
+    if any(k in combined for k in _NON_RETRYABLE_KEYWORDS):
+        return False
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    return any(k in combined for k in _RETRYABLE_KEYWORDS)
+
+
+def scrape_ticker_with_retry(
+    ticker: str,
+    fx_provider: FxRateProvider,
+    today: date,
+    retries: int = 3,
+    backoff_base: float = 2.0,
+    skip_release_date: bool = False,
+    scrape_fn: Callable[..., list[FundamentalRow]] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> list[FundamentalRow]:
+    """Jalankan scrape_ticker dengan retry dan exponential backoff + jitter untuk error sementara."""
+    fn = scrape_fn or scrape_ticker
+    attempt = 0
+    while True:
+        try:
+            return fn(ticker, fx_provider, today=today, skip_release_date=skip_release_date)
+        except Exception as exc:
+            if attempt >= retries or not is_retryable_error(exc):
+                raise
+            delay = backoff_base * (2**attempt) + random.uniform(0.0, 0.5)
+            sleep_fn(delay)
+            attempt += 1
+
+
+def _error_row(ticker: str, today: date, message: str) -> FundamentalRow:
+    return FundamentalRow(
+        ticker=ticker,
+        period="N/A",
+        basis="Error",
+        period_end=today,
+        release_date="N/A",
+        market_cap_idr=None,
+        revenue_idr=None,
+        net_income_idr=None,
+        per_annualized=None,
+        pbv=None,
+        orig_currency="N/A",
+        fx_rate=None,
+        equity_idr=None,
+        equity_date=None,
+        notes=message,
+    )
+
+
+def _format_duration(seconds: float) -> str:
+    secs = max(0, int(round(seconds)))
+    mins, rem = divmod(secs, 60)
+    hrs, mins = divmod(mins, 60)
+    if hrs:
+        return f"{hrs}h{mins:02d}m{rem:02d}s"
+    if mins:
+        return f"{mins}m{rem:02d}s"
+    return f"{rem}s"
+
+
+def scrape_tickers_parallel(
+    tickers: list[str],
+    fx_provider: FxRateProvider,
+    today: date,
+    workers: int = 6,
+    retries: int = 3,
+    backoff_base: float = 2.0,
+    skip_release_date: bool = False,
+    scrape_fn: Callable[..., list[FundamentalRow]] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[list[FundamentalRow], list[tuple[str, str]]]:
+    """Ambil data banyak ticker secara paralel menggunakan ThreadPoolExecutor."""
+    total = len(tickers)
+    max_workers = max(1, min(workers, total))
+    all_rows: list[FundamentalRow] = []
+    errors: list[tuple[str, str]] = []
+    print_lock = threading.Lock()
+    start_all = time.monotonic()
+
+    def run_one(ticker: str) -> tuple[str, list[FundamentalRow], float, str | None]:
+        t0 = time.monotonic()
+        try:
+            rows = scrape_ticker_with_retry(
+                ticker,
+                fx_provider,
+                today=today,
+                retries=retries,
+                backoff_base=backoff_base,
+                skip_release_date=skip_release_date,
+                scrape_fn=scrape_fn,
+                sleep_fn=sleep_fn,
+            )
+            return ticker, rows, time.monotonic() - t0, None
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+            return ticker, [_error_row(ticker, today, err_msg)], time.monotonic() - t0, err_msg
+
+    completed = 0
+    ok_count = 0
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {executor.submit(run_one, sym): sym for sym in tickers}
+        for fut in as_completed(futures):
+            ticker, rows, took, err_msg = fut.result()
+            completed += 1
+            all_rows.extend(rows)
+            if err_msg is not None:
+                errors.append((ticker, err_msg))
+                status = f"ERROR ({err_msg[:80]})"
+            else:
+                ok_count += 1
+                status = f"{len(rows)} periode"
+
+            elapsed = time.monotonic() - start_all
+            avg = elapsed / completed
+            eta = avg * (total - completed)
+            with print_lock:
+                print(
+                    f"[{completed:>{len(str(total))}}/{total}] {ticker:<8} -> {status} "
+                    f"({took:.1f}s) | ok:{ok_count} err:{len(errors)} | ETA {_format_duration(eta)}",
+                    flush=True,
+                )
+
+    return all_rows, errors
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -741,48 +932,79 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=Path("data"),
         help="Folder output file .xlsx. Default: data",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=6,
+        help="Jumlah thread paralel (rekomendasi: 4-8). Default: 6",
+    )
+    parser.add_argument(
+        "--retries",
+        type=int,
+        default=3,
+        help="Jumlah percobaan ulang saat kena rate limit / error sementara. Default: 3",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Batasi hanya N kode saham pertama (berguna untuk uji cepat).",
+    )
+    parser.add_argument(
+        "--skip-release-date",
+        action="store_true",
+        help="Lewati fetch earnings_dates agar scraping lebih cepat (kolom Release Date jadi N/A).",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
+    if args.workers < 1:
+        raise SystemExit("--workers harus >= 1")
+    if args.retries < 0:
+        raise SystemExit("--retries harus >= 0")
+    if args.limit is not None and args.limit < 1:
+        raise SystemExit("--limit harus >= 1")
+
     tickers = read_tickers(args.input)
     if not tickers:
         raise SystemExit(f"Tidak ada kode saham valid di {args.input}")
+    if args.limit is not None:
+        tickers = tickers[: args.limit]
 
     now_jkt = datetime.now(JAKARTA_TZ)
     fx_provider = FxRateProvider()
-    all_rows: list[FundamentalRow] = []
+    print(
+        f"Memulai scraping {len(tickers)} kode saham "
+        f"(workers={min(args.workers, len(tickers))}, retries={args.retries}, "
+        f"skip_release_date={args.skip_release_date}) ..."
+    )
+    try:
+        fx_provider.get_rate("USD", now_jkt.date())
+    except Exception as exc:
+        print(f"[WARN] Pre-warm kurs USDIDR=X gagal (akan dicoba ulang saat dibutuhkan): {exc}")
 
-    for ticker in tickers:
-        print(f"Fetching {ticker} ...")
-        try:
-            ticker_rows = scrape_ticker(ticker, fx_provider, today=now_jkt.date())
-            all_rows.extend(ticker_rows)
-            print(f"  -> {len(ticker_rows)} periode")
-        except Exception as exc:
-            print(f"  [ERROR] {ticker}: {exc}")
-            all_rows.append(
-                FundamentalRow(
-                    ticker=ticker,
-                    period="N/A",
-                    basis="Error",
-                    period_end=now_jkt.date(),
-                    release_date="N/A",
-                    market_cap_idr=None,
-                    revenue_idr=None,
-                    net_income_idr=None,
-                    per_annualized=None,
-                    pbv=None,
-                    orig_currency="N/A",
-                    fx_rate=None,
-                    equity_idr=None,
-                    equity_date=None,
-                    notes=str(exc),
-                )
-            )
+    t_start = time.monotonic()
+    all_rows, errors = scrape_tickers_parallel(
+        tickers,
+        fx_provider,
+        today=now_jkt.date(),
+        workers=args.workers,
+        retries=args.retries,
+        skip_release_date=args.skip_release_date,
+    )
+    total_elapsed = time.monotonic() - t_start
 
     timestamp = now_jkt.strftime("%Y%m%d_%H%M%S")
     output_path = args.output_dir / f"idx_fundamentals_{timestamp}.xlsx"
-    export_to_xlsx(all_rows, tickers, output_path)
-    print(f"\nSelesai! File tersimpan di: {output_path}")
+    export_to_xlsx(all_rows, tickers, output_path, errors=errors)
+    print(
+        f"\nSelesai dalam {_format_duration(total_elapsed)}! "
+        f"Berhasil: {len(tickers) - len(errors)}/{len(tickers)}, Gagal: {len(errors)}."
+    )
+    if errors:
+        sample = ", ".join(t for t, _ in errors[:20])
+        suffix = f" (+{len(errors) - 20} lainnya)" if len(errors) > 20 else ""
+        print(f"Ticker gagal (lihat sheet 'Errors'): {sample}{suffix}")
+    print(f"File tersimpan di: {output_path}")
